@@ -1,4 +1,4 @@
-# TEAM18_SDP27
+# RTHM 
 UMass ECE415/416 Senior Design Project
 
 This repository is intended to store all related design files, including software source files, 
