@@ -27,8 +27,8 @@ enum {
 #define CNFG_ECG_VAL   ((0x1u << 23) | (0x1u << 16) | (1u << 14) | (0x1u << 12)) /* 125sps, 40v/v fixed gain for now. 0.5hz-100hz BW*/
 #define CNFG_RTOR1_VAL ((0x3u << 20) | (0xFu << 16) | (1u << 15) | (0x2u << 12) | (0x6u << 8)) /* R-detect; revisit */
 #define MNGR_INT_VAL   ((31u << 19) | (0x1u << 4) | (1u << 2)) /* EINT fires every 32 samples */
-#define EN_INT_VAL     ((1u << 23) | 0x3u) /* EINT ON INTB, RRINT ON INT2B. OPEN DRAIN 125KOHM PULL UP */
-#define EN_INT2_VAL    ((1u << 10) | 0x3u)
+#define EN_INT_VAL     ((1u << 23) | 0x1u) /* EINT ON INTB, RRINT ON INT2B. OPEN DRAIN 125KOHM PULL UP */
+#define EN_INT2_VAL    ((1u << 10) | 0x1u)
 
 enum { ETAG_VALID = 0, ETAG_FAST = 1, ETAG_VALID_EOF = 2,
        ETAG_FAST_EOF = 3, ETAG_EMPTY = 6, ETAG_OVERFLOW = 7 };

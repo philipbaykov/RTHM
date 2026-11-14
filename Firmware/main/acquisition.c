@@ -20,7 +20,10 @@ static int s_rr_count;
 
 #define RR_THRESHOLD 0.100f
 
-static void process_ecg_fifo(void)
+/* drain_all=false: normal EINT service (stop once INTB deasserts).
+ * drain_all=true : empty the FIFO completely, so the sample counter reflects
+ *                  "now" -- used to timestamp RR interrupts in the sample domain. */
+static void process_ecg_fifo(bool drain_all)
 {
     for (;;) {
         int32_t samples[MAX30003_FIFO_CHUNK_SAMPLES];
@@ -34,7 +37,9 @@ static void process_ecg_fifo(void)
             int64_t first_us = end_us - (int64_t)(n - 1) * ECG_SAMPLE_PERIOD_US;
             memory_append_ecg_samples(samples, n, first_us);
         }
-        if (n == 0 || gpio_get_level(PIN_MAX_INTB) != 0) break;
+        if (n == 0) break;
+        if (drain_all ? (n < MAX30003_FIFO_CHUNK_SAMPLES)   /* EOF/EMPTY reached */
+                      : (gpio_get_level(PIN_MAX_INTB) != 0)) break;
     }
 }
 
@@ -76,10 +81,15 @@ static void push_rr(float rr_s)
 
 static void process_rr_interrupt(void)
 {
+    /* Bring the ECG ring up to date first so the marker index is accurate
+     * to within one sample (8 ms) of when the RRINT was serviced. */
+    process_ecg_fifo(true);
     float rr_s = config_read_rr_seconds();
+    memory_mark_rr_event(rr_s);
     if (!isfinite(rr_s) || rr_s <= 0.0f) {
         ESP_LOGW(TAG, "RTOR invalid/zero (%.4f s)", rr_s);
     }
+    
     push_rr(rr_s);
 }
 
@@ -91,9 +101,9 @@ void acquisition_task(void *arg)
         uint32_t events = 0;
         xTaskNotifyWait(0, UINT32_MAX, &events, portMAX_DELAY);
         /* Drain ECG first to keep FIFO service latency low. All MAX SPI stays here. */
-        if (events & ACQ_EVENT_EINT) process_ecg_fifo();
+        if (events & ACQ_EVENT_EINT) process_ecg_fifo(false);
         if (events & ACQ_EVENT_RRINT) process_rr_interrupt();
         /* Recheck active-low lines in case another edge occurred while servicing. */
-        if (gpio_get_level(PIN_MAX_INTB) == 0) process_ecg_fifo();
+        if (gpio_get_level(PIN_MAX_INTB) == 0) process_ecg_fifo(false);
     }
 }

@@ -136,10 +136,14 @@ bool classifier_submit_rr_window(const rr_window_t *window)
 }
 
 #define SERIAL_CHUNK 125   /* samples per line (1 s of ECG at 125 Hz) */
+#define RR_MARK_CHUNK 32   /* marker pairs per #RR line */
+#define RR_MARK_MAX 256    /* max markers per window (60 RR -> ~61 expected) */
 
 /* Stream the raw ECG behind one classified window over the console UART.
  *   #WIN,<win>,<code>,<svm_score>,<fs_hz>,<n_samples>
  *   #ECG,<win>,<n_in_line>,<raw>,<raw>,...        (repeated)
+ *   #RR,<win>,<n_in_line>,<offset>,<rr_ms>,...    (0+ lines; offset = sample
+ *                                                  index within this window)
  *   #END,<win>
  * Each line is built in a buffer and written with one fputs(). The history
  * mutex is only held inside memory_copy_samples(), never during serial output. */
@@ -173,6 +177,22 @@ static void stream_window_serial(const classification_result_t *r)
         fputs(line, stdout);
         pos += n;
         vTaskDelay(1);       /* yield so IDLE/WDT are never starved by console output */
+    }
+
+    /* RR-interrupt markers that fall inside this ECG segment. */
+    static uint32_t mark_off[RR_MARK_MAX];
+    static uint16_t mark_ms[RR_MARK_MAX];
+    int nm = memory_get_rr_marks(first, end, mark_off, mark_ms, RR_MARK_MAX);
+    for (int k = 0; k < nm; k += RR_MARK_CHUNK) {
+        int cnt = (nm - k) < RR_MARK_CHUNK ? (nm - k) : RR_MARK_CHUNK;
+        int len = snprintf(line, sizeof(line), "#RR,%lu,%d",
+                           (unsigned long)r->window_number, cnt);
+        for (int i = 0; i < cnt; ++i)
+            len += snprintf(line + len, sizeof(line) - len, ",%lu,%u",
+                            (unsigned long)mark_off[k + i], (unsigned)mark_ms[k + i]);
+        line[len++] = '\n';
+        line[len] = 0;
+        fputs(line, stdout);
     }
     printf("#END,%lu\n", (unsigned long)r->window_number);
     fflush(stdout);
