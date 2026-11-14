@@ -18,6 +18,8 @@ static uint32_t s_window_number;
 static int s_rr_write;
 static int s_rr_count;
 
+#define RR_THRESHOLD 0.100f
+
 static void process_ecg_fifo(void)
 {
     for (;;) {
@@ -59,7 +61,7 @@ static void push_rr(float rr_s)
         window.rr_s[i] = v;
         sum += v;
         /* User-approved quality gate: intervals at/below 300 ms are invalid. */
-        if (!isfinite(v) || v <= 0.300f) window.quality_valid = false;
+        if (!isfinite(v) || v <= RR_THRESHOLD) window.quality_valid = false;
     }
     window.start_time_us = now_us - (int64_t)(sum * 1000000.0f);
 

@@ -9,6 +9,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/task.h"
 
 static const char *TAG = "AF_CLASSIFIER";
 static QueueHandle_t s_window_queue;
@@ -134,6 +135,49 @@ bool classifier_submit_rr_window(const rr_window_t *window)
     return xQueueSend(s_window_queue, window, 0) == pdTRUE;
 }
 
+#define SERIAL_CHUNK 125   /* samples per line (1 s of ECG at 125 Hz) */
+
+/* Stream the raw ECG behind one classified window over the console UART.
+ *   #WIN,<win>,<code>,<svm_score>,<fs_hz>,<n_samples>
+ *   #ECG,<win>,<n_in_line>,<raw>,<raw>,...        (repeated)
+ *   #END,<win>
+ * Each line is built in a buffer and written with one fputs(). The history
+ * mutex is only held inside memory_copy_samples(), never during serial output. */
+static void stream_window_serial(const classification_result_t *r)
+{
+    static int32_t buf[SERIAL_CHUNK];
+    static char line[SERIAL_CHUNK * 9 + 48];   /* <= 8 chars/sample incl. comma */
+    uint64_t first, end;
+
+    if (!memory_get_segment(r->start_time_us, r->end_time_us, &first, &end)) {
+        printf("#WIN,%lu,%u,%.6f,%d,0\n#END,%lu\n", (unsigned long)r->window_number,
+               (unsigned)r->code, r->decision_score, ECG_SAMPLE_RATE_HZ,
+               (unsigned long)r->window_number);
+        fflush(stdout);
+        return;
+    }
+    printf("#WIN,%lu,%u,%.6f,%d,%lu\n", (unsigned long)r->window_number,
+           (unsigned)r->code, r->decision_score, ECG_SAMPLE_RATE_HZ,
+           (unsigned long)(end - first));
+
+    for (uint64_t pos = first; pos < end; ) {
+        int want = (end - pos) < SERIAL_CHUNK ? (int)(end - pos) : SERIAL_CHUNK;
+        int n = memory_copy_samples(pos, buf, want);
+        if (n <= 0) break;   /* overwritten mid-stream; host sees a short count and drops the window */
+        int len = snprintf(line, sizeof(line), "#ECG,%lu,%d",
+                           (unsigned long)r->window_number, n);
+        for (int i = 0; i < n; ++i)
+            len += snprintf(line + len, sizeof(line) - len, ",%ld", (long)buf[i]);
+        line[len++] = '\n';
+        line[len] = 0;
+        fputs(line, stdout);
+        pos += n;
+        vTaskDelay(1);       /* yield so IDLE/WDT are never starved by console output */
+    }
+    printf("#END,%lu\n", (unsigned long)r->window_number);
+    fflush(stdout);
+}
+
 void classifier_task(void *arg)
 {
     (void)arg;
@@ -183,6 +227,8 @@ void classifier_task(void *arg)
         if (ble_err == ESP_OK) printf("  BLE: notification sent (0x%02X)\n", (unsigned)result.code);
         else printf("  BLE: not sent (0x%02X, err=%s); waiting for subscribed client\n",
                     (unsigned)result.code, esp_err_to_name(ble_err));
+
+        stream_window_serial(&result);
         fflush(stdout);
     }
 }

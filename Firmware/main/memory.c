@@ -71,3 +71,40 @@ void memory_store_af_event(const classification_result_t *result)
     /* TODO: copy the indicated ring range in chronological order and write it to
        the selected external flash/SD backend after the storage part is selected. */
 }
+
+bool memory_get_segment(int64_t start_us, int64_t end_us, uint64_t *first, uint64_t *end)
+{
+    bool ok = false;
+    if (!first || !end || !s_history_mutex) return false;
+    xSemaphoreTake(s_history_mutex, portMAX_DELAY);
+    if (s_origin_valid && s_valid_count) {
+        int64_t first_t = start_us - s_time_origin_us;
+        int64_t end_t   = end_us   - s_time_origin_us;
+        if (end_t >= 0) {
+            uint64_t f = first_t > 0 ? (uint64_t)(first_t / ECG_SAMPLE_PERIOD_US) : 0;
+            uint64_t e = (uint64_t)(end_t / ECG_SAMPLE_PERIOD_US) + 1;
+            uint64_t oldest = s_total_samples - s_valid_count;
+            if (f < oldest) f = oldest;
+            if (e > s_total_samples) e = s_total_samples;
+            if (e > f) { *first = f; *end = e; ok = true; }
+        }
+    }
+    xSemaphoreGive(s_history_mutex);
+    return ok;
+}
+
+int memory_copy_samples(uint64_t first_index, int32_t *dst, int max_count)
+{
+    int n = 0;
+    if (!dst || max_count <= 0 || !s_history_mutex) return 0;
+    xSemaphoreTake(s_history_mutex, portMAX_DELAY);
+    uint64_t oldest = s_total_samples - s_valid_count;
+    if (first_index >= oldest && first_index < s_total_samples) {
+        uint64_t avail = s_total_samples - first_index;
+        n = avail < (uint64_t)max_count ? (int)avail : max_count;
+        for (int i = 0; i < n; ++i)
+            dst[i] = s_ecg_history[(first_index + i) % ECG_HISTORY_SAMPLES];
+    }
+    xSemaphoreGive(s_history_mutex);
+    return n;
+}

@@ -5,7 +5,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#define PIN_SPI_MOSI 11
+#define PIN_SPI_MOSI 11  
 #define PIN_SPI_MISO 13
 #define PIN_SPI_SCLK 12
 #define PIN_SPI_CS   10

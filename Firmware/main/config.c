@@ -21,13 +21,13 @@ enum {
     REG_ECG_FIFO = 0x21, REG_RTOR = 0x25
 };
 
-/* Values copied from the supplied main.cc prototype configuration. */
-#define CNFG_GEN_VAL   ((1u << 20) | (1u << 19) | (1u << 2))
-#define CNFG_EMUX_VAL  0x000000u
-#define CNFG_ECG_VAL   ((0x2u << 22) | (0x1u << 16) | (1u << 14) | (0x1u << 12))
-#define CNFG_RTOR1_VAL ((0x3u << 20) | (0xFu << 16) | (1u << 15) | (0x2u << 12) | (0x3u << 8))
-#define MNGR_INT_VAL   ((15u << 19) | (0x1u << 4) | (1u << 2))
-#define EN_INT_VAL     ((1u << 23) | 0x3u)
+/* Register config */
+#define CNFG_GEN_VAL   ((1u << 20) | (1u << 19) | (1u << 4) | (3u)) /* PLL OUT = 32KHz,100MOHM bias on ECGP/ECGN */
+#define CNFG_EMUX_VAL  0x000000u /* useless lol */
+#define CNFG_ECG_VAL   ((0x1u << 23) | (0x1u << 16) | (1u << 14) | (0x1u << 12)) /* 125sps, 40v/v fixed gain for now. 0.5hz-100hz BW*/
+#define CNFG_RTOR1_VAL ((0x3u << 20) | (0xFu << 16) | (1u << 15) | (0x2u << 12) | (0x6u << 8)) /* R-detect; revisit */
+#define MNGR_INT_VAL   ((31u << 19) | (0x1u << 4) | (1u << 2)) /* EINT fires every 32 samples */
+#define EN_INT_VAL     ((1u << 23) | 0x3u) /* EINT ON INTB, RRINT ON INT2B. OPEN DRAIN 125KOHM PULL UP */
 #define EN_INT2_VAL    ((1u << 10) | 0x3u)
 
 enum { ETAG_VALID = 0, ETAG_FAST = 1, ETAG_VALID_EOF = 2,
@@ -40,7 +40,7 @@ static spi_device_handle_t s_spi;
 static TaskHandle_t s_acq_task;
 static SemaphoreHandle_t s_spi_mutex;
 
-
+/* MAX30003 3-byte register write */
 static void max_write(uint8_t reg, uint32_t data24)
 {
     uint8_t tx[4] = {
@@ -54,12 +54,14 @@ static void max_write(uint8_t reg, uint32_t data24)
     t.length = 32;
     t.tx_buffer = tx;
 
-    xSemaphoreTake(s_spi_mutex, portMAX_DELAY);
+    xSemaphoreTake(s_spi_mutex, portMAX_DELAY); // lock spi bus on writes; seeing issues with 2x drivers at the same time
     esp_err_t err = spi_device_polling_transmit(s_spi, &t);
-    xSemaphoreGive(s_spi_mutex);
+    xSemaphoreGive(s_spi_mutex); // release
 
     ESP_ERROR_CHECK(err);
 }
+
+/* MAX30003 register read (req + resp) */
 static uint32_t max_read(uint8_t reg)
 {
     uint8_t tx[4] = {(uint8_t)((reg << 1) | 1u), 0, 0, 0};
@@ -70,9 +72,9 @@ static uint32_t max_read(uint8_t reg)
     t.tx_buffer = tx;
     t.rx_buffer = rx;
 
-    xSemaphoreTake(s_spi_mutex, portMAX_DELAY);
+    xSemaphoreTake(s_spi_mutex, portMAX_DELAY); // lock spi bus on writes; seeing issues with 2x drivers at the same time
     esp_err_t err = spi_device_polling_transmit(s_spi, &t);
-    xSemaphoreGive(s_spi_mutex);
+    xSemaphoreGive(s_spi_mutex); // release
 
     ESP_ERROR_CHECK(err);
 
@@ -91,6 +93,7 @@ esp_err_t config_init(void)
         TAG,
         "Failed to create SPI mutex"
     );
+    // Master, disable qspi driver
     spi_bus_config_t bus = {0};
     bus.mosi_io_num = PIN_SPI_MOSI;
     bus.miso_io_num = PIN_SPI_MISO;
@@ -100,6 +103,7 @@ esp_err_t config_init(void)
     bus.max_transfer_sz = 4;
     ESP_RETURN_ON_ERROR(spi_bus_initialize(SPI_HOST_USED, &bus, SPI_DMA_DISABLED), TAG, "SPI bus init");
 
+    // 1MHz sclk for now - lower as needed
     spi_device_interface_config_t dev = {0};
     dev.clock_speed_hz = SPI_CLOCK_HZ;
     dev.mode = 0;
@@ -122,7 +126,7 @@ esp_err_t config_init(void)
         ESP_LOGE(TAG, "MAX30003 INFO=0x%06lx; expected 0x5xxxxx", (unsigned long)info);
         return ESP_ERR_INVALID_RESPONSE;
     }
-    ESP_LOGI(TAG, "MAX30003 ready: INFO=0x%06lx, ECG=125 sps, RTOR enabled", (unsigned long)info);
+    ESP_LOGI(TAG, "MAX30003 ready: INFO=0x%06lx, ECG=500 sps, RTOR enabled", (unsigned long)info);
     return ESP_OK;
 }
 
@@ -154,8 +158,8 @@ void config_start_interrupts(TaskHandle_t acquisition_task)
 
 void config_start_acquisition(void)
 {
-    vTaskDelay(pdMS_TO_TICKS(100)); /* MAX30003 PLL lock */
-    max_write(REG_SYNCH, 0);
+    vTaskDelay(pdMS_TO_TICKS(100)); /* pll lock */
+    max_write(REG_SYNCH, 0); /* global sync */
     ESP_LOGI(TAG, "MAX30003 synchronized; acquisition started");
 }
 
