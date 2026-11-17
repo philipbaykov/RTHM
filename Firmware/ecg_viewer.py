@@ -220,15 +220,11 @@ def main():
                                         fontsize=6, color="green"))
 
                         title.set_text(
-                            f"Window {w['win']}  |  {label}  |  SVM score "
-                            f"{w['score']:.3f}  |  {len(y)} samples ({x[-1]:.1f} s)"
-                            f"  |  {len(marks)} RR marks"
-                            + (f", {len(imarks)} interpolated" if imarks else "")
-                            + (f"  |  motion {motion_s:.0f} s" if spans else ""))
+                            f"{label}  |  SVM score "
+                            f"{w['score']:.3f}  |  {len(y)} samples ({x[-1]:.1f} s)")
                         title.set_color(colour)
                         status.set_text(
-                            time.strftime("Updated %H:%M:%S")
-                            + ("  (RR marker line corrupted)" if w["rr_bad"] else ""))
+                            ("  (RR marker line corrupted)" if w["rr_bad"] else ""))
             except queue.Empty:
                 pass
             plt.pause(0.1)
