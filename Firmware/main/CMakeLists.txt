@@ -6,6 +6,7 @@ idf_component_register(
         "classifier.c"
         "ble.c"
         "memory.c"
+        "motion.c"
     INCLUDE_DIRS "."
-    REQUIRES esp_driver_gpio esp_driver_spi esp_timer bt
+    REQUIRES esp_driver_gpio esp_driver_spi esp_driver_i2c esp_timer bt
 )

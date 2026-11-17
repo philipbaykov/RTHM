@@ -5,7 +5,7 @@
 #include "freertos/semphr.h"
 
 static const char *TAG = "ECG_MEMORY";
-/* One 300-second raw ECG ring: 150 kB. Timestamps are derived from sample index. */
+/* Raw ECG ring (ECG_HISTORY_SECONDS). Timestamps are derived from sample index. */
 static int32_t s_ecg_history[ECG_HISTORY_SAMPLES];
 static uint32_t s_write_index;
 static uint32_t s_valid_count;
@@ -17,6 +17,7 @@ static SemaphoreHandle_t s_history_mutex;
 /* RR-interrupt marker ring (guarded by s_history_mutex). */
 static uint64_t s_rr_mark_idx[RR_MARK_RING];
 static uint16_t s_rr_mark_ms[RR_MARK_RING];
+static uint8_t s_rr_mark_kind[RR_MARK_RING];
 static uint32_t s_rr_mark_total;
 
 esp_err_t memory_init(void)
@@ -115,25 +116,55 @@ int memory_copy_samples(uint64_t first_index, int32_t *dst, int max_count)
     return n;
 }
 
-void memory_mark_rr_event(float rr_s)
+int64_t memory_sample_time_us(uint64_t sample_index)
 {
-    if (!s_history_mutex) return;
-    uint16_t ms = 0;
-    if (isfinite(rr_s) && rr_s > 0.0f) {
-        float v = rr_s * 1000.0f + 0.5f;
-        ms = v > 65535.0f ? 65535 : (uint16_t)v;
-    }
+    int64_t t = 0;
+    if (!s_history_mutex) return 0;
     xSemaphoreTake(s_history_mutex, portMAX_DELAY);
-    /* Newest sample that has been drained = the sample "at" the interrupt. */
-    uint64_t idx = s_total_samples ? s_total_samples - 1 : 0;
+    t = s_time_origin_us + (int64_t)sample_index * ECG_SAMPLE_PERIOD_US;
+    xSemaphoreGive(s_history_mutex);
+    return t;
+}
+
+static uint16_t rr_to_ms(float rr_s)
+{
+    if (!isfinite(rr_s) || rr_s <= 0.0f) return 0;
+    float v = rr_s * 1000.0f + 0.5f;
+    return v > 65535.0f ? 65535 : (uint16_t)v;
+}
+
+/* Caller must hold s_history_mutex. */
+static void mark_locked(uint64_t idx, uint16_t ms, rr_mark_kind_t kind)
+{
     uint32_t slot = s_rr_mark_total % RR_MARK_RING;
     s_rr_mark_idx[slot] = idx;
     s_rr_mark_ms[slot] = ms;
+    s_rr_mark_kind[slot] = (uint8_t)kind;
     s_rr_mark_total++;
+}
+
+uint64_t memory_mark_rr_event(float rr_s)
+{
+    if (!s_history_mutex) return 0;
+    uint16_t ms = rr_to_ms(rr_s);
+    xSemaphoreTake(s_history_mutex, portMAX_DELAY);
+    /* Newest sample that has been drained = the sample "at" the interrupt. */
+    uint64_t idx = s_total_samples ? s_total_samples - 1 : 0;
+    mark_locked(idx, ms, RR_MARK_RAW);
+    xSemaphoreGive(s_history_mutex);
+    return idx;
+}
+
+void memory_mark_interp_event(uint64_t sample_index, float rr_s)
+{
+    if (!s_history_mutex) return;
+    uint16_t ms = rr_to_ms(rr_s);
+    xSemaphoreTake(s_history_mutex, portMAX_DELAY);
+    mark_locked(sample_index, ms, RR_MARK_INTERP);
     xSemaphoreGive(s_history_mutex);
 }
 
-int memory_get_rr_marks(uint64_t first, uint64_t end,
+int memory_get_rr_marks(uint64_t first, uint64_t end, rr_mark_kind_t kind,
                         uint32_t *offsets, uint16_t *rr_ms, int max_count)
 {
     int n = 0;
@@ -142,6 +173,7 @@ int memory_get_rr_marks(uint64_t first, uint64_t end,
     uint32_t stored = s_rr_mark_total < RR_MARK_RING ? s_rr_mark_total : RR_MARK_RING;
     for (uint32_t k = s_rr_mark_total - stored; k != s_rr_mark_total && n < max_count; ++k) {
         uint32_t slot = k % RR_MARK_RING;
+        if (s_rr_mark_kind[slot] != (uint8_t)kind) continue;
         uint64_t idx = s_rr_mark_idx[slot];
         if (idx >= first && idx < end) {
             offsets[n] = (uint32_t)(idx - first);

@@ -4,6 +4,7 @@
 #include <string.h>
 #include "ble.h"
 #include "memory.h"
+#include "motion.h"
 #include "svm_model.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -142,11 +143,56 @@ bool classifier_submit_rr_window(const rr_window_t *window)
 /* Stream the raw ECG behind one classified window over the console UART.
  *   #WIN,<win>,<code>,<svm_score>,<fs_hz>,<n_samples>
  *   #ECG,<win>,<n_in_line>,<raw>,<raw>,...        (repeated)
- *   #RR,<win>,<n_in_line>,<offset>,<rr_ms>,...    (0+ lines; offset = sample
- *                                                  index within this window)
+ *   #RR,<win>,<n_in_line>,<offset>,<rr_ms>,...    (0+ lines; raw RR interrupts;
+ *                                                  offset = sample index in window)
+ *   #RRI,<win>,<n_in_line>,<offset>,<rr_ms>,...   (0+ lines; interpolated beats)
+ *   #MOT,<win>,<n_spans>,<start>,<end>,...         (0-1 line; sample offsets [start,end) where
+ *                                                  the accelerometer was over threshold)
  *   #END,<win>
  * Each line is built in a buffer and written with one fputs(). The history
  * mutex is only held inside memory_copy_samples(), never during serial output. */
+static void stream_marks(char *line, size_t line_size, uint32_t win, const char *tag,
+                         uint64_t first, uint64_t end, rr_mark_kind_t kind)
+{
+    static uint32_t mark_off[RR_MARK_MAX];
+    static uint16_t mark_ms[RR_MARK_MAX];
+    int nm = memory_get_rr_marks(first, end, kind, mark_off, mark_ms, RR_MARK_MAX);
+    for (int k = 0; k < nm; k += RR_MARK_CHUNK) {
+        int cnt = (nm - k) < RR_MARK_CHUNK ? (nm - k) : RR_MARK_CHUNK;
+        int len = snprintf(line, line_size, "%s,%lu,%d", tag, (unsigned long)win, cnt);
+        for (int i = 0; i < cnt; ++i)
+            len += snprintf(line + len, line_size - len, ",%lu,%u",
+                            (unsigned long)mark_off[k + i], (unsigned)mark_ms[k + i]);
+        line[len++] = '\n';
+        line[len] = 0;
+        fputs(line, stdout);
+    }
+}
+
+#define MOTION_SPANS_MAX 16
+
+/* Motion-active spans (whole seconds, see motion.h) inside this ECG segment. */
+static void stream_motion(char *line, size_t line_size, uint32_t win, uint64_t first, uint64_t end)
+{
+    int64_t t0 = memory_sample_time_us(first);
+    int64_t t1 = memory_sample_time_us(end);
+    int64_t a[MOTION_SPANS_MAX], b[MOTION_SPANS_MAX];
+    int n = motion_get_active_spans(t0, t1, a, b, MOTION_SPANS_MAX);
+    if (n <= 0) return;
+    const int64_t max_off = (int64_t)(end - first);
+    int len = snprintf(line, line_size, "#MOT,%lu,%d", (unsigned long)win, n);
+    for (int i = 0; i < n; ++i) {
+        int64_t s0 = (a[i] - t0) / ECG_SAMPLE_PERIOD_US;
+        int64_t s1 = (b[i] - t0 + ECG_SAMPLE_PERIOD_US - 1) / ECG_SAMPLE_PERIOD_US;
+        if (s0 < 0) s0 = 0;
+        if (s1 > max_off) s1 = max_off;
+        len += snprintf(line + len, line_size - len, ",%ld,%ld", (long)s0, (long)s1);
+    }
+    line[len++] = '\n';
+    line[len] = 0;
+    fputs(line, stdout);
+}
+
 static void stream_window_serial(const classification_result_t *r)
 {
     static int32_t buf[SERIAL_CHUNK];
@@ -179,21 +225,10 @@ static void stream_window_serial(const classification_result_t *r)
         vTaskDelay(1);       /* yield so IDLE/WDT are never starved by console output */
     }
 
-    /* RR-interrupt markers that fall inside this ECG segment. */
-    static uint32_t mark_off[RR_MARK_MAX];
-    static uint16_t mark_ms[RR_MARK_MAX];
-    int nm = memory_get_rr_marks(first, end, mark_off, mark_ms, RR_MARK_MAX);
-    for (int k = 0; k < nm; k += RR_MARK_CHUNK) {
-        int cnt = (nm - k) < RR_MARK_CHUNK ? (nm - k) : RR_MARK_CHUNK;
-        int len = snprintf(line, sizeof(line), "#RR,%lu,%d",
-                           (unsigned long)r->window_number, cnt);
-        for (int i = 0; i < cnt; ++i)
-            len += snprintf(line + len, sizeof(line) - len, ",%lu,%u",
-                            (unsigned long)mark_off[k + i], (unsigned)mark_ms[k + i]);
-        line[len++] = '\n';
-        line[len] = 0;
-        fputs(line, stdout);
-    }
+    /* Raw RR interrupts (red) and interpolated beats (green) inside this segment. */
+    stream_marks(line, sizeof(line), r->window_number, "#RR", first, end, RR_MARK_RAW);
+    stream_marks(line, sizeof(line), r->window_number, "#RRI", first, end, RR_MARK_INTERP);
+    stream_motion(line, sizeof(line), r->window_number, first, end);
     printf("#END,%lu\n", (unsigned long)r->window_number);
     fflush(stdout);
 }
@@ -211,10 +246,21 @@ void classifier_task(void *arg)
         result.end_time_us = window.end_time_us;
         result.quality_valid = window.quality_valid;
         result.decision_score = NAN;
+        result.motion_g = NAN;
         for (int i = 0; i < 5; ++i) result.features[i] = NAN;
 
+        /* Motion is handled upstream: intervals overlapping motion were replaced
+           by interpolation in acquisition.c. Only reject windows that are mostly
+           synthetic. Motion summary is kept for the debug log. */
+        result.interp_count = window.interp_count;
+        result.interp_gated = window.interp_count > RR_INTERP_MAX_PER_WINDOW;
+        motion_summary_t mot;
+        bool motion_ok = motion_get_summary(window.start_time_us, window.end_time_us, &mot)
+                         && mot.coverage >= MOTION_MIN_COVERAGE;
+        if (motion_ok) result.motion_g = mot.worst_sec_g;
+
         int64_t start = esp_timer_get_time();
-        if (!window.quality_valid) {
+        if (!window.quality_valid || result.interp_gated) {
             result.code = CLASSIFICATION_INCONCLUSIVE;
         } else {
             compute_features(window.rr_s, result.features);
@@ -231,16 +277,29 @@ void classifier_task(void *arg)
                window.quality_valid ? "VALID" : "INVALID",
                (window.end_time_us - window.start_time_us) / 1e6);
         printf("  RR(s):");
-        for (int i = 0; i < RR_WINDOW_LENGTH; ++i) printf(" %.3f", window.rr_s[i]);
+        for (int i = 0; i < RR_WINDOW_LENGTH; ++i)   /* '*' = interpolated */
+            printf(" %.3f%s", window.rr_s[i], (window.interp_mask >> i) & 1ULL ? "*" : "");
         printf("\n");
         printf("  FEATURES: nRMSSD=%.7f nSDNN=%.7f Shannon=%.7f SampEn=%.7f pNN50=%.7f\n",
                result.features[0], result.features[1], result.features[2],
                result.features[3], result.features[4]);
+        if (motion_ok)
+            printf("  MOTION: active=%u/%u s  worst_sec=%.4f g  peak=%.4f g  mean=%.4f g  "
+                   "coverage=%.0f%%%s\n",
+                   (unsigned)mot.active_secs, (unsigned)mot.total_secs, mot.worst_sec_g,
+                   mot.peak_g, mot.mean_g, mot.coverage * 100.0f,
+                   "");
+        else
+            printf("  MOTION: n/a (coverage=%.0f%%)\n", mot.coverage * 100.0f);
+        printf("  INTERPOLATED: %u/%d RR (max %d)%s\n", (unsigned)window.interp_count,
+               RR_WINDOW_LENGTH, RR_INTERP_MAX_PER_WINDOW,
+               result.interp_gated ? "  -> too many, SVM skipped" : "");
         printf("  SVM: score=%.8f threshold=%.8f inference=%lld us\n",
                result.decision_score, SVM_THRESHOLD, (long long)elapsed_us);
         printf("  CLASSIFICATION: 0x%02X (%s)\n", (unsigned)result.code,
                result.code == CLASSIFICATION_NO_AF ? "No AFib detected" :
-               result.code == CLASSIFICATION_POSSIBLE_AF ? "Possible AFib" : "Inconclusive");
+               result.code == CLASSIFICATION_POSSIBLE_AF ? "Possible AFib" :
+               result.interp_gated ? "Inconclusive (motion)" : "Inconclusive");
 
         if (result.code == CLASSIFICATION_POSSIBLE_AF) memory_store_af_event(&result);
         esp_err_t ble_err = ble_send_classification((uint8_t)result.code);
