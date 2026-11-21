@@ -10,6 +10,7 @@
 #include "host/ble_uuid.h"
 #include "host/ble_gatt.h"
 #include "host/ble_gap.h"
+#include "host/ble_att.h"
 #include "os/os_mbuf.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
@@ -24,11 +25,16 @@ static const ble_uuid128_t s_service_uuid = BLE_UUID128_INIT(
 static const ble_uuid128_t s_classification_uuid = BLE_UUID128_INIT(
     0x00, 0x10, 0x8b, 0x5e, 0x7c, 0x2a, 0x3d, 0x9f,
     0x52, 0x4a, 0x4b, 0x6f, 0x02, 0x00, 0x6e, 0x7b);
+static const ble_uuid128_t s_segment_uuid = BLE_UUID128_INIT(
+    0x00, 0x10, 0x8b, 0x5e, 0x7c, 0x2a, 0x3d, 0x9f,
+    0x52, 0x4a, 0x4b, 0x6f, 0x03, 0x00, 0x6e, 0x7b);
 
 static uint16_t s_classification_value_handle;
+static uint16_t s_segment_value_handle;
 static uint16_t s_connection_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint8_t s_last_classification = 0x02;
 static bool s_notifications_enabled;
+static bool s_segment_notify_enabled;
 static uint8_t s_own_addr_type;
 static portMUX_TYPE s_ble_mux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -43,12 +49,26 @@ static int classification_access(uint16_t conn_handle, uint16_t attr_handle,
     return BLE_ATT_ERR_UNLIKELY;
 }
 
+/* Notify-only: nothing to read. */
+static int segment_access(uint16_t conn_handle, uint16_t attr_handle,
+                          struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn_handle; (void)attr_handle; (void)ctxt; (void)arg;
+    return BLE_ATT_ERR_UNLIKELY;
+}
+
 static const struct ble_gatt_chr_def s_characteristics[] = {
     {
         .uuid = &s_classification_uuid.u,
         .access_cb = classification_access,
         .val_handle = &s_classification_value_handle,
         .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
+    },
+    {
+        .uuid = &s_segment_uuid.u,
+        .access_cb = segment_access,
+        .val_handle = &s_segment_value_handle,
+        .flags = BLE_GATT_CHR_F_NOTIFY,
     },
     {0}
 };
@@ -73,6 +93,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             portENTER_CRITICAL(&s_ble_mux);
             s_connection_handle = event->connect.conn_handle;
             s_notifications_enabled = false;
+            s_segment_notify_enabled = false;
             portEXIT_CRITICAL(&s_ble_mux);
             ESP_LOGI(TAG, "Phone connected; waiting for CCCD notification subscription");
         } else {
@@ -86,6 +107,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         portENTER_CRITICAL(&s_ble_mux);
         s_connection_handle = BLE_HS_CONN_HANDLE_NONE;
         s_notifications_enabled = false;
+        s_segment_notify_enabled = false;
         portEXIT_CRITICAL(&s_ble_mux);
         start_advertising();
         return 0;
@@ -97,7 +119,18 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             portEXIT_CRITICAL(&s_ble_mux);
             ESP_LOGI(TAG, "Classification notifications %s",
                      event->subscribe.cur_notify ? "enabled" : "disabled");
+        } else if (event->subscribe.attr_handle == s_segment_value_handle) {
+            portENTER_CRITICAL(&s_ble_mux);
+            s_segment_notify_enabled = event->subscribe.cur_notify;
+            portEXIT_CRITICAL(&s_ble_mux);
+            ESP_LOGI(TAG, "ECG segment notifications %s",
+                     event->subscribe.cur_notify ? "enabled" : "disabled");
         }
+        return 0;
+
+    case BLE_GAP_EVENT_MTU:
+        ESP_LOGI(TAG, "ATT MTU now %u (%u ECG samples per segment packet)",
+                 (unsigned)event->mtu.value, (unsigned)((event->mtu.value - 10) / 3));
         return 0;
 
     case BLE_GAP_EVENT_ADV_COMPLETE:
@@ -198,4 +231,42 @@ esp_err_t ble_send_classification(uint8_t result)
         return ESP_FAIL;
     }
     return ESP_OK;
+}
+
+bool ble_segment_ready(void)
+{
+    bool ok;
+    portENTER_CRITICAL(&s_ble_mux);
+    ok = s_connection_handle != BLE_HS_CONN_HANDLE_NONE && s_segment_notify_enabled;
+    portEXIT_CRITICAL(&s_ble_mux);
+    return ok;
+}
+
+uint16_t ble_segment_max_payload(void)
+{
+    uint16_t conn;
+    portENTER_CRITICAL(&s_ble_mux);
+    conn = s_connection_handle;
+    portEXIT_CRITICAL(&s_ble_mux);
+    if (conn == BLE_HS_CONN_HANDLE_NONE) return 0;
+    uint16_t mtu = ble_att_mtu(conn);
+    return mtu > 3 ? (uint16_t)(mtu - 3) : 0;
+}
+
+esp_err_t ble_segment_notify(const void *data, uint16_t len)
+{
+    uint16_t conn;
+    portENTER_CRITICAL(&s_ble_mux);
+    conn = s_segment_notify_enabled ? s_connection_handle : BLE_HS_CONN_HANDLE_NONE;
+    portEXIT_CRITICAL(&s_ble_mux);
+    if (conn == BLE_HS_CONN_HANDLE_NONE) return ESP_ERR_INVALID_STATE;
+
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(data, len);
+    if (!om) return ESP_ERR_NO_MEM;                      /* mbuf pool empty: retry shortly */
+    int rc = ble_gatts_notify_custom(conn, s_segment_value_handle, om);   /* consumes om */
+    if (rc == 0) return ESP_OK;
+    if (rc == BLE_HS_ENOMEM) return ESP_ERR_NO_MEM;
+    if (rc == BLE_HS_ENOTCONN) return ESP_ERR_INVALID_STATE;
+    ESP_LOGW(TAG, "Segment notify failed: rc=%d", rc);
+    return ESP_FAIL;
 }

@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <string.h>
 #include "ble.h"
+#include "config.h"
+#include "seg_ble.h"
 #include "memory.h"
 #include "motion.h"
 #include "svm_model.h"
@@ -136,6 +138,7 @@ bool classifier_submit_rr_window(const rr_window_t *window)
     return xQueueSend(s_window_queue, window, 0) == pdTRUE;
 }
 
+#if !SEGMENT_OUTPUT_BLE
 #define SERIAL_CHUNK 125   /* samples per line (1 s of ECG at 125 Hz) */
 #define RR_MARK_CHUNK 32   /* marker pairs per #RR line */
 #define RR_MARK_MAX 256    /* max markers per window (60 RR -> ~61 expected) */
@@ -232,6 +235,7 @@ static void stream_window_serial(const classification_result_t *r)
     printf("#END,%lu\n", (unsigned long)r->window_number);
     fflush(stdout);
 }
+#endif /* !SEGMENT_OUTPUT_BLE */
 
 void classifier_task(void *arg)
 {
@@ -307,7 +311,12 @@ void classifier_task(void *arg)
         else printf("  BLE: not sent (0x%02X, err=%s); waiting for subscribed client\n",
                     (unsigned)result.code, esp_err_to_name(ble_err));
 
+#if SEGMENT_OUTPUT_BLE
+        fflush(stdout);
+        seg_ble_send(&result, SVM_THRESHOLD);   /* logs its own result; no-op if no phone */
+#else
         stream_window_serial(&result);
+#endif
         fflush(stdout);
     }
 }

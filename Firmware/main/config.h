@@ -26,6 +26,17 @@
 #define PIN_I2C_SDA   23
 #define PIN_I2C_SCL   22
 
+/* Where each classified window's raw ECG segment goes (the 1-byte classification
+ * notify is sent in both builds):
+ *   0 = serial only (#WIN/#ECG/#RR/#RRI/#MOT/#END lines for ecg_viewer.py)
+ *   1 = BLE only (START/DATA/END notifications to the phone, see seg_ble.h)
+ * Set it here, or per build without editing:
+ *   idf.py -DSEGMENT_OUTPUT_BLE=1 build      (sticks in the CMake cache;
+ *   idf.py -DSEGMENT_OUTPUT_BLE=0 build       pass 0 to switch back) */
+#ifndef SEGMENT_OUTPUT_BLE
+#define SEGMENT_OUTPUT_BLE 1
+#endif
+
 #define ECG_SAMPLE_RATE_HZ 125
 #define ECG_SAMPLE_PERIOD_US (1000000 / ECG_SAMPLE_RATE_HZ)
 #define MAX30003_RTOR_LSB_S 0.008f
