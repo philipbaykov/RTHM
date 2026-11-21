@@ -171,7 +171,7 @@ def main():
                         line.set_data(x, y)
                         ax.relim()
                         #ax.autoscale_view()
-                        ax.set_ylim(-2000, 2000)
+                        ax.set_ylim(-1000, 1000)
                         ax.set_xlim(0, max(x[-1], 1.0))
 
                         for a in rr_artists:
